@@ -8,8 +8,7 @@ Firmware for the LilyGO T5 4.7 S3 e-paper board using PlatformIO + Arduino.
 - Multi-city weather dashboard (runtime list up to 20 cities)
 - Touch navigation (`< Prev`, `Next >`) between cities
 - Runtime configuration from SD card (no reflashing for Wi-Fi/cities/API key/units)
-- Local web UI for editing config (`/`, `/api/status`, `/api/config`)
-- Default city selection at boot (`default_city_index`)
+- Local web UI for editing config (`Wifi`,`Cities`,`API key`)
 - Temperature unit switch in UI (`metric`/`imperial`, display conversion)
 - AP fallback setup mode when config is missing/invalid or Wi-Fi connect fails
 - Cached city snapshots stored in SPIFFS
