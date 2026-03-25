@@ -4,23 +4,18 @@
 
 namespace AppConfig {
 
-static constexpr uint8_t kMaxCities = 5;
-
-// Fill non-empty city entries to enable them (e.g. "Paris,FR" or "Redmond,WA,US").
-// Extra spaces around commas are ignored automatically ("Redmond, US" is accepted).
-static constexpr const char *kCityQueries[kMaxCities] = {
-    "Redmond,US",
-    "Seoul,KR",
-    "Antony,FR",
-    "",
-    ""
-};
 
 static constexpr uint32_t kUpdateIntervalSeconds = 3600;
 static constexpr uint32_t kInteractionWindowMs = 120000;
 static constexpr uint32_t kTouchDebounceMs = 350;
 static constexpr uint32_t kStaleAfterSeconds = 5400;
 static constexpr uint8_t kFullRefreshEveryNCycles = 6;
+
+// Runtime config limits and setup portal behavior.
+static constexpr uint8_t kRuntimeCityCap = 20;
+static constexpr const char *kConfigApSsidPrefix = "T5-Weather-Setup";
+static constexpr uint16_t kConfigRebootDelayMs = 600;
+static constexpr uint16_t kConfigServerPollMs = 20;
 
 // Keep disabled by default; some boards/pins cannot deep-sleep wake reliably.
 static constexpr bool kEnableTouchWakeup = false;
@@ -34,5 +29,4 @@ static constexpr const char *kNtpServer1 = "pool.ntp.org";
 static constexpr const char *kNtpServer2 = "time.nist.gov";
 
 } // namespace AppConfig
-
 

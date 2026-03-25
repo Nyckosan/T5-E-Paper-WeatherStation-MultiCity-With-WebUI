@@ -9,7 +9,20 @@ class DisplayRenderer {
 public:
     bool begin();
 
-    void renderDashboard(const CityState &city, uint8_t cityIndex, uint8_t cityCount, bool forceFullRefresh);
+    void renderDashboard(const CityState &city,
+                         uint8_t pageIndex,
+                         uint8_t pageCount,
+                         bool forceFullRefresh,
+                         bool useImperial = false);
+    void renderConfigPage(const String &configUrl,
+                          const String &apSsid,
+                          bool configServerReachable,
+                          bool useImperial,
+                          uint8_t cityCount,
+                          uint8_t defaultCityIndex,
+                          uint8_t pageIndex,
+                          uint8_t pageCount,
+                          bool forceFullRefresh);
     void renderStatusMessage(const String &title, const String &detail, bool forceFullRefresh);
 
 private:

@@ -11,6 +11,7 @@ enum class TouchAction {
     None,
     PrevCity,
     NextCity,
+    EnterConfigMode,
 };
 
 namespace TouchPins {
@@ -34,6 +35,9 @@ static constexpr int kPrevXMax = 220;
 
 static constexpr int kNextXMin = EPD_WIDTH - 220;
 static constexpr int kNextXMax = EPD_WIDTH - 20;
+
+static constexpr int kConfigXMin = (EPD_WIDTH / 2) - 140;
+static constexpr int kConfigXMax = (EPD_WIDTH / 2) + 140;
 } // namespace TouchZones
 
 class TouchInput {
@@ -49,4 +53,7 @@ private:
     bool _ready = false;
     bool _touchHeld = false;
     uint32_t _lastTouchMs = 0;
+    TouchAction _pendingAction = TouchAction::None;
+    uint8_t _pendingSamples = 0;
+    uint32_t _pendingSinceMs = 0;
 };

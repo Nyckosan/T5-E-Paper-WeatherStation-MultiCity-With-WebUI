@@ -257,8 +257,14 @@ void fillFromForecastRow(const JsonObjectConst &row, HourlyForecast &entry)
 
 } // namespace
 
-WeatherClient::WeatherClient(const String &apiKey) : _apiKey(apiKey)
+WeatherClient::WeatherClient(const String &apiKey)
 {
+    setApiKey(apiKey);
+}
+
+void WeatherClient::setApiKey(const String &apiKey)
+{
+    _apiKey = apiKey;
     _apiKey.trim();
 }
 
@@ -269,6 +275,11 @@ const String &WeatherClient::lastError() const
 
 bool WeatherClient::resolveCity(CityState &city)
 {
+    if (_apiKey.isEmpty()) {
+        _lastError = "OpenWeather API key is empty";
+        return false;
+    }
+
     const GeoQueryCriteria criteria = parseGeoQuery(city.query);
     if (criteria.normalizedQuery.isEmpty()) {
         _lastError = "City query is empty";
@@ -383,11 +394,16 @@ bool WeatherClient::resolveCity(CityState &city)
 bool WeatherClient::fetchCityWeather(CityState &city)
 {
     _lastError = "";
+    if (_apiKey.isEmpty()) {
+        _lastError = "OpenWeather API key is empty";
+        return false;
+    }
 
     if (!city.hasCoordinates && !resolveCity(city)) {
         return false;
     }
 
+    // Keep weather data internal in metric units; unit selection is display-only.
     const String apiParams =
         "lat=" + String(city.latitude, 6) +
         "&lon=" + String(city.longitude, 6) +

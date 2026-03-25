@@ -5,6 +5,10 @@
 
 namespace {
 
+constexpr uint8_t kTouchConfirmSamples = 3;
+constexpr uint32_t kTouchConfirmHoldMs = 45;
+constexpr uint32_t kMinTouchDebounceMs = 900;
+
 bool probeTouchAddress(uint8_t address)
 {
     Wire.beginTransmission(address);
@@ -50,6 +54,10 @@ TouchAction detectStrictFooterAction(int32_t x, int32_t y)
 
     if (y < TouchZones::kFooterTop || y > TouchZones::kFooterBottom) {
         return TouchAction::None;
+    }
+
+    if (x >= TouchZones::kConfigXMin && x <= TouchZones::kConfigXMax) {
+        return TouchAction::EnterConfigMode;
     }
 
     if (x >= TouchZones::kPrevXMin && x <= TouchZones::kPrevXMax) {
@@ -154,6 +162,9 @@ bool TouchInput::begin()
     _ready = false;
     _touchHeld = false;
     _lastTouchMs = 0;
+    _pendingAction = TouchAction::None;
+    _pendingSamples = 0;
+    _pendingSinceMs = 0;
 
     // The controller may not be ready immediately after deep-sleep wake.
     if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED) {
@@ -226,6 +237,41 @@ TouchAction TouchInput::pollTouchAction(uint32_t debounceMs)
 
     if (!hasTouch) {
         _touchHeld = false;
+        _pendingAction = TouchAction::None;
+        _pendingSamples = 0;
+        _pendingSinceMs = 0;
+        return TouchAction::None;
+    }
+
+    const uint32_t now = millis();
+    const uint32_t effectiveDebounceMs =
+        (debounceMs < kMinTouchDebounceMs) ? kMinTouchDebounceMs : debounceMs;
+    if ((now - _lastTouchMs) < effectiveDebounceMs) {
+        return TouchAction::None;
+    }
+
+    const TouchAction action = detectActionWithTransforms(rawX, rawY);
+    if (action == TouchAction::None) {
+        _pendingAction = TouchAction::None;
+        _pendingSamples = 0;
+        _pendingSinceMs = 0;
+        return TouchAction::None;
+    }
+
+    // Require a short stable press to suppress sporadic GT911 ghost touches.
+    if (_pendingAction != action) {
+        _pendingAction = action;
+        _pendingSamples = 1;
+        _pendingSinceMs = now;
+        return TouchAction::None;
+    }
+
+    if (_pendingSamples < 255) {
+        ++_pendingSamples;
+    }
+
+    if (_pendingSamples < kTouchConfirmSamples ||
+        (now - _pendingSinceMs) < kTouchConfirmHoldMs) {
         return TouchAction::None;
     }
 
@@ -234,21 +280,16 @@ TouchAction TouchInput::pollTouchAction(uint32_t debounceMs)
         return TouchAction::None;
     }
     _touchHeld = true;
+    _pendingAction = TouchAction::None;
+    _pendingSamples = 0;
+    _pendingSinceMs = 0;
+    _lastTouchMs = now;
 
-    const uint32_t now = millis();
-    if ((now - _lastTouchMs) < debounceMs) {
-        return TouchAction::None;
-    }
-
-    const TouchAction action = detectActionWithTransforms(rawX, rawY);
-    if (action != TouchAction::None) {
-        _lastTouchMs = now;
-        Serial.printf("[touch] src=%s raw=(%ld,%ld) action=%d\n",
-                      source,
-                      static_cast<long>(rawX),
-                      static_cast<long>(rawY),
-                      static_cast<int>(action));
-    }
+    Serial.printf("[touch] src=%s raw=(%ld,%ld) action=%d\n",
+                  source,
+                  static_cast<long>(rawX),
+                  static_cast<long>(rawY),
+                  static_cast<int>(action));
 
     return action;
 }

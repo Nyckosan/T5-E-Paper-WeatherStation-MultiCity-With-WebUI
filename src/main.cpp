@@ -1,29 +1,39 @@
 #include <Arduino.h>
 
 #include <WiFi.h>
+#include <driver/gpio.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
-#include <driver/gpio.h>
 #include <time.h>
 
 #include "app_config.h"
+#include "config_server.h"
 #include "display_renderer.h"
+#include "runtime_config.h"
 #include "state_store.h"
 #include "touch_input.h"
 #include "weather_client.h"
 #include "weather_types.h"
-
-#if __has_include("secrets.h")
-#include "secrets.h"
-#else
-#error "Missing include/secrets.h. Copy include/secrets.example.h to include/secrets.h and fill credentials."
-#endif
 
 namespace {
 
 constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;
 constexpr uint32_t NTP_WAIT_TIMEOUT_MS = 12000;
 constexpr uint32_t DEFAULT_UPDATE_INTERVAL_SECONDS = 3600;
+
+[[noreturn]] void runConfigPortal(const String &title, const String &detail);
+String buildSetupApSsid();
+
+DisplayRenderer gDisplay;
+TouchInput gTouch;
+StateStore gStateStore;
+RuntimeConfigStore gRuntimeStore;
+RuntimeConfig gRuntimeConfig;
+ConfigServer gConfigServer(gRuntimeStore, gRuntimeConfig);
+WeatherClient gWeather("");
+
+CityState gCities[AppConfig::kRuntimeCityCap];
+uint8_t gCityCount = 0;
 
 const char *resetReasonLabel(esp_reset_reason_t reason)
 {
@@ -109,9 +119,11 @@ void logBootDiagnostics()
                   wakeupCauseLabel(wakeCause));
 }
 
-String maskedKeyInfo()
+String maskedKeyInfo(const String &rawKey)
 {
-    const String key = String(OWM_API_KEY);
+    String key = rawKey;
+    key.trim();
+
     const size_t len = key.length();
     String suffix = key;
     if (len > 4) {
@@ -121,13 +133,57 @@ String maskedKeyInfo()
     return "len=" + String(len) + ", suffix=" + suffix;
 }
 
-DisplayRenderer gDisplay;
-TouchInput gTouch;
-StateStore gStateStore;
-WeatherClient gWeather(OWM_API_KEY);
+const char *runtimeConfigStatusLabel(RuntimeConfigStatus status)
+{
+    switch (status) {
+        case RuntimeConfigStatus::Ok:
+            return "ok";
+        case RuntimeConfigStatus::SdInitFailed:
+            return "sd_init_failed";
+        case RuntimeConfigStatus::MissingFile:
+            return "missing_file";
+        case RuntimeConfigStatus::OpenReadFailed:
+            return "open_read_failed";
+        case RuntimeConfigStatus::JsonParseFailed:
+            return "json_parse_failed";
+        case RuntimeConfigStatus::InvalidSchema:
+            return "invalid_schema";
+        case RuntimeConfigStatus::OpenWriteFailed:
+            return "open_write_failed";
+        case RuntimeConfigStatus::SerializeFailed:
+            return "serialize_failed";
+        case RuntimeConfigStatus::RenameFailed:
+            return "rename_failed";
+        default:
+            return "unknown";
+    }
+}
 
-CityState gCities[AppConfig::kMaxCities];
-uint8_t gCityCount = 0;
+String runtimeConfigSetupReason(RuntimeConfigStatus status)
+{
+    switch (status) {
+        case RuntimeConfigStatus::MissingFile:
+            return "";
+        case RuntimeConfigStatus::JsonParseFailed:
+        case RuntimeConfigStatus::InvalidSchema:
+            return "SD config is invalid";
+        case RuntimeConfigStatus::OpenReadFailed:
+            return "Cannot read SD config";
+        case RuntimeConfigStatus::SdInitFailed:
+            return "SD card init failed";
+        case RuntimeConfigStatus::OpenWriteFailed:
+        case RuntimeConfigStatus::SerializeFailed:
+        case RuntimeConfigStatus::RenameFailed:
+            return "Cannot save SD config";
+        default:
+            return "Setup required";
+    }
+}
+
+bool useImperialUnits()
+{
+    return gRuntimeConfig.units == RuntimeUnits::Imperial;
+}
 
 uint8_t clampIndex(uint8_t candidate)
 {
@@ -137,26 +193,36 @@ uint8_t clampIndex(uint8_t candidate)
     return static_cast<uint8_t>(candidate % gCityCount);
 }
 
-uint8_t initializeCities()
+bool initializeCitiesFromRuntimeConfig()
 {
-    uint8_t count = 0;
-    for (uint8_t i = 0; i < AppConfig::kMaxCities; ++i) {
-        const char *entry = AppConfig::kCityQueries[i];
-        if (entry == nullptr || entry[0] == '\0') {
+    gCityCount = 0;
+    for (uint8_t i = 0; i < AppConfig::kRuntimeCityCap; ++i) {
+        gCities[i] = CityState{};
+    }
+
+    const uint8_t maxCities = static_cast<uint8_t>(RuntimeConfig::kMaxCities < AppConfig::kRuntimeCityCap
+                                                        ? RuntimeConfig::kMaxCities
+                                                        : AppConfig::kRuntimeCityCap);
+
+    const uint8_t count = gRuntimeConfig.cityCount < maxCities ? gRuntimeConfig.cityCount : maxCities;
+    for (uint8_t i = 0; i < count; ++i) {
+        const String query = gRuntimeConfig.cities[i];
+        if (query.isEmpty()) {
             continue;
         }
 
-        gCities[count].query = String(entry);
-        ++count;
+        gCities[gCityCount].query = query;
+        ++gCityCount;
     }
-    return count;
+
+    return gCityCount > 0;
 }
 
-bool connectWifi()
+bool connectWifi(const String &ssid, const String &password)
 {
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    WiFi.begin(ssid.c_str(), password.c_str());
 
     const uint32_t start = millis();
     while (WiFi.status() != WL_CONNECTED) {
@@ -225,6 +291,41 @@ String statusDetailForCity(const CityState &city)
     return "No data for " + city.query;
 }
 
+bool isApiKeyConfigError(const String &error)
+{
+    String lower = error;
+    lower.toLowerCase();
+    return lower.indexOf("api key") >= 0 ||
+           lower.startsWith("http 401") ||
+           lower.startsWith("http 403");
+}
+
+bool isGeocodeConfigError(const String &error)
+{
+    String lower = error;
+    lower.toLowerCase();
+    return lower.indexOf("geocoding returned no results") >= 0 ||
+           lower.indexOf("no geocode match") >= 0 ||
+           lower.indexOf("city query is empty") >= 0 ||
+           lower.indexOf("no coordinates") >= 0;
+}
+
+bool isSetupRecoverableWeatherConfigError(const String &error)
+{
+    return isApiKeyConfigError(error) || isGeocodeConfigError(error);
+}
+
+String setupDetailForWeatherConfigError(const CityState &city)
+{
+    if (isApiKeyConfigError(city.lastError)) {
+        return "API key failed for " + city.query;
+    }
+    if (isGeocodeConfigError(city.lastError)) {
+        return "City geocode failed for " + city.query;
+    }
+    return "Weather config failed for " + city.query;
+}
+
 bool refreshCity(uint8_t cityIndex)
 {
     if (cityIndex >= gCityCount) {
@@ -237,6 +338,10 @@ bool refreshCity(uint8_t cityIndex)
         city.lastError = gWeather.lastError();
         city.snapshot.stale = true;
         Serial.println("[weather] Failed " + city.query + " -> " + city.lastError);
+
+        if (isSetupRecoverableWeatherConfigError(city.lastError)) {
+            runConfigPortal("Error: Verify Setup", setupDetailForWeatherConfigError(city));
+        }
         return false;
     }
 
@@ -305,31 +410,115 @@ void enterDeepSleep()
 #endif
 
         if (!configuredDeepSleepTouchWake) {
-            // Avoid light-sleep fallback restart loops on boards where this GPIO
-            // cannot be used as a deep-sleep wake source.
             Serial.printf("[sleep] touch wake unavailable on GPIO %d; timer wake only\r\n", TouchPins::kTouchInt);
         }
     }
 
     epd_poweroff_all();
-
     esp_deep_sleep_start();
 }
 
-void renderActiveCity(uint8_t activeCityIndex, bool forceFullRefresh)
+uint8_t totalPageCount()
 {
-    if (activeCityIndex >= gCityCount) {
-        gDisplay.renderStatusMessage("No city", "No city available to render", true);
+    return static_cast<uint8_t>(gCityCount + 1);
+}
+
+uint8_t clampPageIndex(uint8_t candidate)
+{
+    const uint8_t pages = totalPageCount();
+    if (pages == 0) {
+        return 0;
+    }
+    return static_cast<uint8_t>(candidate % pages);
+}
+
+String currentConfigUrl()
+{
+    if (gConfigServer.mode() == ConfigServerMode::Ap) {
+        return "http://192.168.4.1";
+    }
+
+    if (gConfigServer.mode() == ConfigServerMode::Sta && WiFi.status() == WL_CONNECTED) {
+        return "http://" + WiFi.localIP().toString();
+    }
+
+    return "";
+}
+
+void renderActivePage(uint8_t activePageIndex, bool forceFullRefresh, bool useImperial)
+{
+    const uint8_t pages = totalPageCount();
+    const uint8_t pageIndex = clampPageIndex(activePageIndex);
+
+    if (pageIndex >= gCityCount) {
+        const bool configServerReachable =
+            (gConfigServer.mode() == ConfigServerMode::Ap) ||
+            ((gConfigServer.mode() == ConfigServerMode::Sta) && WiFi.status() == WL_CONNECTED);
+
+        const uint8_t defaultCityIndex = clampIndex(gRuntimeConfig.defaultCityIndex);
+        gDisplay.renderConfigPage(currentConfigUrl(),
+                                  buildSetupApSsid(),
+                                  configServerReachable,
+                                  useImperial,
+                                  gCityCount,
+                                  defaultCityIndex,
+                                  pageIndex,
+                                  pages,
+                                  forceFullRefresh);
         return;
     }
 
-    const CityState &city = gCities[activeCityIndex];
+    const CityState &city = gCities[pageIndex];
     if (!city.snapshot.valid) {
         gDisplay.renderStatusMessage("Weather unavailable", statusDetailForCity(city), true);
         return;
     }
 
-    gDisplay.renderDashboard(city, activeCityIndex, gCityCount, forceFullRefresh);
+    gDisplay.renderDashboard(city, pageIndex, pages, forceFullRefresh, useImperial);
+}
+
+String buildSetupApSsid()
+{
+    const uint32_t chip = static_cast<uint32_t>(ESP.getEfuseMac() & 0xFFFFU);
+    char suffix[5] = {0};
+    snprintf(suffix, sizeof(suffix), "%04X", static_cast<unsigned int>(chip));
+    return String(AppConfig::kConfigApSsidPrefix) + "-" + suffix;
+}
+
+[[noreturn]] void runConfigPortal(const String &title, const String &detail)
+{
+    disconnectWifi();
+
+    const String apSsid = buildSetupApSsid();
+    WiFi.mode(WIFI_AP);
+    const bool apReady = WiFi.softAP(apSsid.c_str());
+    if (!apReady) {
+        gDisplay.renderStatusMessage("Setup error", "Failed to start AP mode", true);
+    } else {
+        gConfigServer.beginAp(apSsid);
+        String message;
+        if (!detail.isEmpty()) {
+            message = detail + "\n\n";
+        }
+        message += "1. Connect to Wi-Fi: " + apSsid + "\n" +
+                   "2. Open browser: http://192.168.4.1\n" +
+                   "3. Fill settings and tap Save";
+
+        Serial.println("[setup] " + detail);
+        Serial.println("[setup] Join AP: " + apSsid);
+        Serial.println("[setup] Open: http://192.168.4.1");
+        Serial.println("[setup] Fill fields and tap Save.");
+
+        gDisplay.renderStatusMessage(title, message, true);
+    }
+
+    while (true) {
+        gConfigServer.handleClient();
+        if (gConfigServer.shouldRebootNow(millis())) {
+            ESP.restart();
+        }
+        delay(AppConfig::kConfigServerPollMs);
+    }
 }
 
 } // namespace
@@ -339,7 +528,6 @@ void setup()
     Serial.begin(115200);
     delay(100);
     logBootDiagnostics();
-    Serial.println("[cfg] OWM key " + maskedKeyInfo());
 
     if (!gDisplay.begin()) {
         while (true) {
@@ -355,22 +543,42 @@ void setup()
         enterDeepSleep();
     }
 
-    gCityCount = initializeCities();
-    if (gCityCount == 0) {
-        gDisplay.renderStatusMessage("Configuration error", "Add at least one city in app_config.h", true);
-        delay(5000);
-        enterDeepSleep();
+    String configError;
+    if (!gRuntimeStore.begin(configError)) {
+        runConfigPortal("Error: Verify Setup", "SD card init failed");
     }
 
-    uint8_t activeCityIndex = 0;
+    RuntimeConfig loadedConfig;
+    RuntimeConfigStatus loadStatus = gRuntimeStore.load(loadedConfig, configError);
+    if (loadStatus != RuntimeConfigStatus::Ok) {
+        Serial.println("[cfg] Runtime config load failed: " + String(runtimeConfigStatusLabel(loadStatus)) +
+                       " (" + configError + ")");
+        const String setupTitle =
+            (loadStatus == RuntimeConfigStatus::MissingFile) ? "Setup required"
+                                                             : "Error: Verify Setup";
+        runConfigPortal(setupTitle, runtimeConfigSetupReason(loadStatus));
+    }
+
+    gRuntimeConfig = loadedConfig;
+    gWeather.setApiKey(gRuntimeConfig.owmApiKey);
+
+    Serial.println("[cfg] OWM key " + maskedKeyInfo(gRuntimeConfig.owmApiKey));
+    Serial.println(String("[cfg] Units ") +
+                   (gRuntimeConfig.units == RuntimeUnits::Imperial ? "imperial" : "metric"));
+
+    if (!initializeCitiesFromRuntimeConfig()) {
+        runConfigPortal("Error: Verify Setup", "Add at least one city");
+    }
+
+    const bool useImperial = useImperialUnits();
+
+    uint8_t selectedCityIndex = clampIndex(gRuntimeConfig.defaultCityIndex);
+    uint8_t activePageIndex = selectedCityIndex;
     uint8_t roundRobinIndex = 0;
     uint32_t refreshCounter = 0;
 
-    gStateStore.loadActiveCityIndex(activeCityIndex);
     gStateStore.loadRoundRobinIndex(roundRobinIndex);
     gStateStore.loadRefreshCounter(refreshCounter);
-
-    activeCityIndex = clampIndex(activeCityIndex);
     roundRobinIndex = clampIndex(roundRobinIndex);
 
     for (uint8_t i = 0; i < gCityCount; ++i) {
@@ -381,7 +589,6 @@ void setup()
 
         const String configuredQuery = gCities[i].query;
         if (!configuredQuery.equalsIgnoreCase(loaded.query)) {
-            // City list changed, drop stale coordinates/cache for this slot.
             gCities[i] = CityState{};
             gCities[i].query = configuredQuery;
             continue;
@@ -394,35 +601,30 @@ void setup()
     gTouch.begin();
 
     gDisplay.renderStatusMessage("Network", "Connecting Wi-Fi", true);
+    if (!connectWifi(gRuntimeConfig.wifiSsid, gRuntimeConfig.wifiPassword)) {
+        runConfigPortal("Error: Verify Setup", "Wi-Fi connection failed");
+    }
 
-    const bool wifiConnected = connectWifi();
-    if (wifiConnected) {
-        syncTime();
+    gConfigServer.beginSta();
+    syncTime();
 
-        refreshCity(activeCityIndex);
-
-        if (gCityCount > 1) {
-            uint8_t extraCity = roundRobinIndex;
-            if (extraCity == activeCityIndex) {
-                extraCity = clampIndex(static_cast<uint8_t>(extraCity + 1));
-            }
-
-            refreshCity(extraCity);
-            roundRobinIndex = clampIndex(static_cast<uint8_t>(extraCity + 1));
-            gStateStore.saveRoundRobinIndex(roundRobinIndex);
+    refreshCity(selectedCityIndex);
+    if (gCityCount > 1) {
+        uint8_t extraCity = roundRobinIndex;
+        if (extraCity == selectedCityIndex) {
+            extraCity = clampIndex(static_cast<uint8_t>(extraCity + 1));
         }
-    } else if (activeCityIndex < gCityCount) {
-        gCities[activeCityIndex].lastError = "Wi-Fi connection failed";
+
+        refreshCity(extraCity);
+        roundRobinIndex = clampIndex(static_cast<uint8_t>(extraCity + 1));
+        gStateStore.saveRoundRobinIndex(roundRobinIndex);
     }
 
     refreshStaleFlags();
-
-    // Always do a clean full refresh after status screens to prevent ghost text
-    // (for example, "Network") from lingering into the dashboard.
-    renderActiveCity(activeCityIndex, true);
+    renderActivePage(activePageIndex, true, useImperial);
 
     gStateStore.saveRefreshCounter(refreshCounter + 1);
-    gStateStore.saveActiveCityIndex(activeCityIndex);
+    gStateStore.saveActiveCityIndex(selectedCityIndex);
 
     const uint32_t refreshIntervalSec =
         (AppConfig::kUpdateIntervalSeconds == 0) ? DEFAULT_UPDATE_INTERVAL_SECONDS
@@ -431,19 +633,24 @@ void setup()
 
     uint32_t interactionStart = millis();
     while ((millis() - interactionStart) < AppConfig::kInteractionWindowMs) {
+        gConfigServer.handleClient();
+        if (gConfigServer.shouldRebootNow(millis())) {
+            ESP.restart();
+        }
+
         const time_t now = time(nullptr);
         const time_t boundary = currentRefreshBoundary(now, refreshIntervalSec);
         if (boundary > 0 && boundary > lastRefreshBoundary) {
             lastRefreshBoundary = boundary;
             Serial.println("[refresh] on-hour boundary reached during interaction window");
 
-            const bool canUseWifiNow = wifiConnected && (WiFi.status() == WL_CONNECTED);
+            const bool canUseWifiNow = WiFi.status() == WL_CONNECTED;
             if (canUseWifiNow) {
-                refreshCity(activeCityIndex);
+                refreshCity(selectedCityIndex);
 
                 if (gCityCount > 1) {
                     uint8_t extraCity = roundRobinIndex;
-                    if (extraCity == activeCityIndex) {
+                    if (extraCity == selectedCityIndex) {
                         extraCity = clampIndex(static_cast<uint8_t>(extraCity + 1));
                     }
 
@@ -451,17 +658,17 @@ void setup()
                     roundRobinIndex = clampIndex(static_cast<uint8_t>(extraCity + 1));
                     gStateStore.saveRoundRobinIndex(roundRobinIndex);
                 }
-            } else if (activeCityIndex < gCityCount) {
-                gCities[activeCityIndex].lastError = "Wi-Fi unavailable at hourly refresh";
-                gCities[activeCityIndex].snapshot.stale = true;
+            } else if (selectedCityIndex < gCityCount) {
+                gCities[selectedCityIndex].lastError = "Wi-Fi unavailable at hourly refresh";
+                gCities[selectedCityIndex].snapshot.stale = true;
             }
 
             refreshStaleFlags();
-            renderActiveCity(activeCityIndex, true);
+            renderActivePage(activePageIndex, true, useImperial);
 
             ++refreshCounter;
             gStateStore.saveRefreshCounter(refreshCounter);
-            gStateStore.saveActiveCityIndex(activeCityIndex);
+            gStateStore.saveActiveCityIndex(selectedCityIndex);
 
             interactionStart = millis();
             continue;
@@ -469,32 +676,44 @@ void setup()
 
         const TouchAction action = gTouch.pollTouchAction(AppConfig::kTouchDebounceMs);
         if (action == TouchAction::None) {
-            delay(20);
+            delay(AppConfig::kConfigServerPollMs);
             continue;
         }
 
-        if (action == TouchAction::PrevCity) {
-            activeCityIndex = (activeCityIndex == 0) ? static_cast<uint8_t>(gCityCount - 1)
-                                                     : static_cast<uint8_t>(activeCityIndex - 1);
-        } else if (action == TouchAction::NextCity) {
-            activeCityIndex = clampIndex(static_cast<uint8_t>(activeCityIndex + 1));
+        if (action == TouchAction::EnterConfigMode) {
+            if (activePageIndex == gCityCount) {
+                runConfigPortal("Config mode", "Manage Wi-Fi, API key, cities, and units");
+            }
+            continue;
         }
 
-        gStateStore.saveActiveCityIndex(activeCityIndex);
+        const uint8_t pageCount = totalPageCount();
+        if (action == TouchAction::PrevCity) {
+            activePageIndex = (activePageIndex == 0) ? static_cast<uint8_t>(pageCount - 1)
+                                                     : static_cast<uint8_t>(activePageIndex - 1);
+        } else if (action == TouchAction::NextCity) {
+            activePageIndex = static_cast<uint8_t>((activePageIndex + 1) % pageCount);
+        }
+
+        if (activePageIndex < gCityCount) {
+            selectedCityIndex = activePageIndex;
+            gStateStore.saveActiveCityIndex(selectedCityIndex);
+        }
+
         refreshStaleFlags();
 
-        if (wifiConnected && gCities[activeCityIndex].snapshot.stale) {
-            refreshCity(activeCityIndex);
+        if (activePageIndex < gCityCount &&
+            WiFi.status() == WL_CONNECTED &&
+            gCities[selectedCityIndex].snapshot.stale) {
+            refreshCity(selectedCityIndex);
             refreshStaleFlags();
         }
 
-        // Force full refresh when user flips city pages to minimize ghosting artifacts.
-        renderActiveCity(activeCityIndex, true);
-
-        // Keep the screen interactive a bit longer after user activity.
+        renderActivePage(activePageIndex, true, useImperial);
         interactionStart = millis();
     }
 
+    gConfigServer.stop();
     disconnectWifi();
 
     if (!AppConfig::kEnableTouchWakeup && AppConfig::kStayAwakeWhenTouchWakeDisabled) {
@@ -510,16 +729,27 @@ void setup()
         while (true) {
             const TouchAction action = gTouch.pollTouchAction(AppConfig::kTouchDebounceMs);
             if (action != TouchAction::None) {
-                if (action == TouchAction::PrevCity) {
-                    activeCityIndex = (activeCityIndex == 0) ? static_cast<uint8_t>(gCityCount - 1)
-                                                             : static_cast<uint8_t>(activeCityIndex - 1);
-                } else if (action == TouchAction::NextCity) {
-                    activeCityIndex = clampIndex(static_cast<uint8_t>(activeCityIndex + 1));
-                }
+                if (action == TouchAction::EnterConfigMode) {
+                    if (activePageIndex == gCityCount) {
+                        runConfigPortal("Config mode", "Manage Wi-Fi, API key, cities, and units");
+                    }
+                } else {
+                    const uint8_t pageCount = totalPageCount();
+                    if (action == TouchAction::PrevCity) {
+                        activePageIndex = (activePageIndex == 0) ? static_cast<uint8_t>(pageCount - 1)
+                                                                 : static_cast<uint8_t>(activePageIndex - 1);
+                    } else if (action == TouchAction::NextCity) {
+                        activePageIndex = static_cast<uint8_t>((activePageIndex + 1) % pageCount);
+                    }
 
-                gStateStore.saveActiveCityIndex(activeCityIndex);
-                refreshStaleFlags();
-                renderActiveCity(activeCityIndex, true);
+                    if (activePageIndex < gCityCount) {
+                        selectedCityIndex = activePageIndex;
+                        gStateStore.saveActiveCityIndex(selectedCityIndex);
+                    }
+
+                    refreshStaleFlags();
+                    renderActivePage(activePageIndex, true, useImperial);
+                }
             }
 
             bool periodicRefreshDue = false;
@@ -539,14 +769,15 @@ void setup()
             if (periodicRefreshDue) {
                 gDisplay.renderStatusMessage("Network", "Refreshing weather", true);
 
-                const bool periodicWifiConnected = connectWifi();
+                const bool periodicWifiConnected =
+                    connectWifi(gRuntimeConfig.wifiSsid, gRuntimeConfig.wifiPassword);
                 if (periodicWifiConnected) {
                     syncTime();
-                    refreshCity(activeCityIndex);
+                    refreshCity(selectedCityIndex);
 
                     if (gCityCount > 1) {
                         uint8_t extraCity = roundRobinIndex;
-                        if (extraCity == activeCityIndex) {
+                        if (extraCity == selectedCityIndex) {
                             extraCity = clampIndex(static_cast<uint8_t>(extraCity + 1));
                         }
 
@@ -554,18 +785,18 @@ void setup()
                         roundRobinIndex = clampIndex(static_cast<uint8_t>(extraCity + 1));
                         gStateStore.saveRoundRobinIndex(roundRobinIndex);
                     }
-                } else if (activeCityIndex < gCityCount) {
-                    gCities[activeCityIndex].lastError = "Wi-Fi connection failed";
-                    gCities[activeCityIndex].snapshot.stale = true;
+                } else if (selectedCityIndex < gCityCount) {
+                    gCities[selectedCityIndex].lastError = "Wi-Fi connection failed";
+                    gCities[selectedCityIndex].snapshot.stale = true;
                 }
 
                 disconnectWifi();
                 refreshStaleFlags();
-                renderActiveCity(activeCityIndex, true);
+                renderActivePage(activePageIndex, true, useImperial);
 
                 ++refreshCounter;
                 gStateStore.saveRefreshCounter(refreshCounter);
-                gStateStore.saveActiveCityIndex(activeCityIndex);
+                gStateStore.saveActiveCityIndex(selectedCityIndex);
                 lastRefreshMs = millis();
 
                 const time_t nowAfterRefresh = time(nullptr);

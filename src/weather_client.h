@@ -8,6 +8,7 @@
 class WeatherClient {
 public:
     explicit WeatherClient(const String &apiKey);
+    void setApiKey(const String &apiKey);
 
     bool resolveCity(CityState &city);
     bool fetchCityWeather(CityState &city);

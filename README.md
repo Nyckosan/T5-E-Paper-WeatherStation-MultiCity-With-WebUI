@@ -1,52 +1,73 @@
-# T5 ePaper Weather Station (Multi-City + Touch)
+# T5 ePaper Weather Station (Runtime Config + Web UI)
 
 Firmware for the LilyGO T5 4.7 S3 e-paper board using PlatformIO + Arduino.
 
 ![T5 Weather Station](T5.jpg)
 
 ## Features
-- Multi-city weather dashboard (up to 5 configured cities)
+- Multi-city weather dashboard (runtime list up to 20 cities)
 - Touch navigation (`< Prev`, `Next >`) between cities
-- Current conditions with humidity, cloud cover, and rain chance
-- 24-hour forecast and 7-day high/low forecast
+- Runtime configuration from SD card (no reflashing for Wi-Fi/cities/API key/units)
+- Local web UI for editing config (`/`, `/api/status`, `/api/config`)
+- Default city selection at boot (`default_city_index`)
+- Temperature unit switch in UI (`metric`/`imperial`, display conversion)
+- AP fallback setup mode when config is missing/invalid or Wi-Fi connect fails
 - Cached city snapshots stored in SPIFFS
-- Deep sleep refresh cycle (default: every 60 minutes)
 
 ## Hardware / Software
 - Board: LilyGO T5 4.7 S3 (`esp32s3box` profile)
 - Framework: Arduino (PlatformIO)
 - API provider: OpenWeatherMap (Geocoding + One Call)
 
-## Project Layout
-- `src/` firmware source code
-- `include/app_config.h` city list and app settings
-- `include/secrets.example.h` credentials template
-- `include/secrets.h` local credentials (gitignored)
-- `platformio.ini` PlatformIO environment and dependencies
+## Runtime Config on SD
+Path: `/config/weather_config.json`
+
+Example:
+
+```json
+{
+  "version": 1,
+  "wifi": { "ssid": "YourWiFi", "password": "YourPassword" },
+  "owm": { "api_key": "YOUR_OPENWEATHERMAP_API_KEY" },
+  "weather": { "units": "metric" },
+  "cities": ["Redmond,US", "Seoul,KR"],
+  "default_city_index": 0
+}
+```
+
+Validation rules:
+- `cities`: 1..20 entries
+- `weather.units`: `metric` or `imperial`
+- `default_city_index`: must point to an existing city
+- required fields must be non-empty
+
+## Boot Behavior
+- Valid SD config + Wi-Fi OK: normal weather flow + web UI served during interaction window.
+- Missing/invalid SD config: device starts setup AP mode and serves web UI.
+- Wi-Fi connect failure: device switches to setup AP mode and serves web UI.
+- Saving config from web UI schedules reboot so changes apply cleanly.
 
 ## Quick Start
 1. Install [PlatformIO](https://platformio.org/).
-2. Create your local credentials file:
-   - Copy `include/secrets.example.h` to `include/secrets.h`
-   - Fill in `WIFI_SSID`, `WIFI_PASSWORD`, and `OWM_API_KEY`
-3. Configure your cities in `include/app_config.h` (`kCityQueries`).
-4. Build and upload:
+2. Build and upload firmware:
    - `pio run`
    - `pio run -t upload`
-5. Optional serial monitor:
+3. First setup:
+   - If SD config is missing/invalid, connect to AP `T5-Weather-Setup-XXXX`.
+   - Open `http://192.168.4.1` and save config.
+4. Optional serial monitor:
    - `pio device monitor --baud 115200`
 
+## Setup Privacy
+- Setup starts with blank fields when config is missing/invalid.
+- Firmware does not prefill Wi-Fi/API/city data from previous compile-time files.
+
 ## Security Notes
-- `include/secrets.h` is intentionally excluded from git via `.gitignore`.
-- Never commit real WiFi passwords or API keys.
-- Keep `include/secrets.example.h` as placeholders only.
+- Setup AP/UI is currently unauthenticated in this phase.
+- SD config stores Wi-Fi password and API key in plain text.
+- Keep backups of your SD config if needed.
 
-## Publishing Checklist
-1. Confirm `include/secrets.h` is placeholder-only or local-only.
-2. Run a secret scan before pushing (example):
-   - `Get-ChildItem -Recurse -File | Select-String -Pattern 'WIFI_SSID|WIFI_PASSWORD|OWM_API_KEY|apikey|api_key|password'`
-3. Commit and push to your remote repository.
+## Publishing Notes
+- `include/secrets.h` remains gitignored.
+- Before publishing, verify no real secrets are committed in source or docs.
 
-## Notes
-- Units default to metric and time format uses 24-hour clock.
-- Touch wake from deep sleep is disabled by default (`kEnableTouchWakeup = false`) due board variance.

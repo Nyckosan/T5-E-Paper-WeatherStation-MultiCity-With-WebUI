@@ -1,5 +1,6 @@
 #include "display_renderer.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -37,6 +38,27 @@ constexpr int PREV_BTN_W = 200;
 
 constexpr int NEXT_BTN_X = EPD_WIDTH - 220;
 constexpr int NEXT_BTN_W = 200;
+
+int16_t toDisplayTempFromMetric(int16_t metricC, bool useImperial)
+{
+    if (!useImperial) {
+        return metricC;
+    }
+
+    const float fahrenheit = static_cast<float>(metricC) * 9.0f / 5.0f + 32.0f;
+    long rounded = lroundf(fahrenheit);
+    if (rounded > INT16_MAX) {
+        rounded = INT16_MAX;
+    } else if (rounded < INT16_MIN) {
+        rounded = INT16_MIN;
+    }
+    return static_cast<int16_t>(rounded);
+}
+
+const char *tempUnitSuffix(bool useImperial)
+{
+    return useImperial ? "F" : "C";
+}
 
 int32_t textWidth(const GFXfont *font, const String &text)
 {
@@ -389,7 +411,11 @@ bool DisplayRenderer::begin()
     return true;
 }
 
-void DisplayRenderer::renderDashboard(const CityState &city, uint8_t cityIndex, uint8_t cityCount, bool forceFullRefresh)
+void DisplayRenderer::renderDashboard(const CityState &city,
+                                      uint8_t pageIndex,
+                                      uint8_t pageCount,
+                                      bool forceFullRefresh,
+                                      bool useImperial)
 {
     clearFramebuffer();
     drawSectionFrames();
@@ -406,17 +432,19 @@ void DisplayRenderer::renderDashboard(const CityState &city, uint8_t cityIndex, 
     const String updated = "Updated: " + formatLocalTime(city.snapshot.fetchedAtEpoch, city.snapshot.timezoneOffsetSec);
     drawText(&OpenSans10B, 20, META_Y, truncateToWidth(&OpenSans10B, updated, EPD_WIDTH - 40));
 
-    const int16_t hi = city.snapshot.daily[0].tempMaxC;
-    const int16_t lo = city.snapshot.daily[0].tempMinC;
+    const String tempUnit = tempUnitSuffix(useImperial);
+    const int16_t currentTemp = toDisplayTempFromMetric(city.snapshot.currentTempC, useImperial);
+    const int16_t hi = toDisplayTempFromMetric(city.snapshot.daily[0].tempMaxC, useImperial);
+    const int16_t lo = toDisplayTempFromMetric(city.snapshot.daily[0].tempMinC, useImperial);
 
     const int currentLeftX = 20;
     const int currentLeftY = CURRENT_BOX_Y + 8;
     const int currentLeftW = 430;
     const int currentLeftH = CURRENT_BOX_H - 16;
 
-    drawText(&OpenSans18B, currentLeftX + 14, CURRENT_BOX_Y + 34, String(city.snapshot.currentTempC) + "C");
+    drawText(&OpenSans18B, currentLeftX + 14, CURRENT_BOX_Y + 34, String(currentTemp) + tempUnit);
     drawText(&OpenSans18B, currentLeftX + 180, CURRENT_BOX_Y + 34, String(city.snapshot.humidityPct) + "%");
-    drawText(&OpenSans12B, currentLeftX + 14, CURRENT_BOX_Y + 60, String(hi) + "C | " + String(lo) + "C");
+    drawText(&OpenSans12B, currentLeftX + 14, CURRENT_BOX_Y + 60, String(hi) + tempUnit + " | " + String(lo) + tempUnit);
 
     const String condition = weatherLabelFromId(city.snapshot.currentWeatherId);
     drawText(&OpenSans12B, currentLeftX + 14, CURRENT_BOX_Y + 82,
@@ -533,17 +561,18 @@ void DisplayRenderer::renderDashboard(const CityState &city, uint8_t cityIndex, 
 
         const int x = cardsX + static_cast<int>(card) * (cardW + cardGap);
 
-        int16_t minTemp = city.snapshot.hourly[startIndex].temperatureC;
-        int16_t maxTemp = city.snapshot.hourly[startIndex].temperatureC;
+        int16_t minTemp = toDisplayTempFromMetric(city.snapshot.hourly[startIndex].temperatureC, useImperial);
+        int16_t maxTemp = toDisplayTempFromMetric(city.snapshot.hourly[startIndex].temperatureC, useImperial);
         uint8_t maxRain = city.snapshot.hourly[startIndex].rainProbPct;
 
         for (size_t j = 1; j < kHoursPerCard && (startIndex + j) < HOURLY_FORECAST_COUNT; ++j) {
             const HourlyForecast &sample = city.snapshot.hourly[startIndex + j];
-            if (sample.temperatureC < minTemp) {
-                minTemp = sample.temperatureC;
+            const int16_t displayTemp = toDisplayTempFromMetric(sample.temperatureC, useImperial);
+            if (displayTemp < minTemp) {
+                minTemp = displayTemp;
             }
-            if (sample.temperatureC > maxTemp) {
-                maxTemp = sample.temperatureC;
+            if (displayTemp > maxTemp) {
+                maxTemp = displayTemp;
             }
             if (sample.rainProbPct > maxRain) {
                 maxRain = sample.rainProbPct;
@@ -577,7 +606,7 @@ void DisplayRenderer::renderDashboard(const CityState &city, uint8_t cityIndex, 
                         !cardIsDaylight,
                         true);
 
-        const String tempRange = String(maxTemp) + "/" + String(minTemp) + "C";
+        const String tempRange = String(maxTemp) + "/" + String(minTemp) + tempUnit;
         drawText(&OpenSans10B,
                  x + (cardW - textWidth(&OpenSans10B, tempRange)) / 2,
                  cardY + cardH - 24,
@@ -599,7 +628,8 @@ void DisplayRenderer::renderDashboard(const CityState &city, uint8_t cityIndex, 
 
     for (size_t i = 0; i < DAILY_FORECAST_COUNT; ++i) {
         const DailyForecast &d = city.snapshot.daily[i];
-        tempTrend[i] = static_cast<int16_t>((d.tempMaxC + d.tempMinC) / 2);
+        const int16_t meanMetricC = static_cast<int16_t>((d.tempMaxC + d.tempMinC) / 2);
+        tempTrend[i] = toDisplayTempFromMetric(meanMetricC, useImperial);
 
         uint8_t humidity = d.humidityPct;
         if (humidity == 0 && d.cloudPct > 0) {
@@ -641,12 +671,12 @@ void DisplayRenderer::renderDashboard(const CityState &city, uint8_t cityIndex, 
                    trendTop,
                    trendPanelW,
                    trendHeight,
-                   "Temp (C)",
+                   String("Temp (") + tempUnit + ")",
                    tempTrend,
                    DAILY_FORECAST_COUNT,
                    tempAxisMin,
                    tempAxisMax,
-                   "C",
+                   tempUnit,
                    dayLabels);
 
     drawTrendChart(trendLeft + trendPanelW + trendGap,
@@ -677,7 +707,112 @@ void DisplayRenderer::renderDashboard(const CityState &city, uint8_t cityIndex, 
     drawText(&OpenSans12B, NEXT_BTN_X + 56, FOOTER_BOX_Y + 22, "Next >");
 
     drawText(&OpenSans12B, (EPD_WIDTH / 2) - 30, FOOTER_BOX_Y + 22,
-             String(cityIndex + 1) + "/" + String(cityCount));
+             String(pageIndex + 1) + "/" + String(pageCount));
+
+    pushToDisplay(forceFullRefresh);
+}
+
+void DisplayRenderer::renderConfigPage(const String &configUrl,
+                                       const String &apSsid,
+                                       bool configServerReachable,
+                                       bool useImperial,
+                                       uint8_t cityCount,
+                                       uint8_t defaultCityIndex,
+                                       uint8_t pageIndex,
+                                       uint8_t pageCount,
+                                       bool forceFullRefresh)
+{
+    clearFramebuffer();
+
+    const int32_t frameX = 14;
+    const int32_t frameY = 10;
+    const int32_t frameW = EPD_WIDTH - (frameX * 2);
+    const int32_t frameH = FOOTER_BOX_Y - frameY - 8;
+    epd_draw_rect(frameX, frameY, frameW, frameH, BLACK, _framebuffer);
+
+    const int32_t cardX = 24;
+    const int32_t cardW = EPD_WIDTH - 48;
+
+    const int32_t heroY = 20;
+    const int32_t heroH = 82;
+    epd_draw_rect(cardX, heroY, cardW, heroH, BLACK, _framebuffer);
+    drawText(&OpenSans18B, cardX + 16, heroY + 32, "Config");
+    drawText(&OpenSans12B,
+             cardX + 16,
+             heroY + 58,
+             "Change Wi-Fi, API key, city list, default city, and units.");
+    const String pageLabel = "Page " + String(pageIndex + 1) + "/" + String(pageCount);
+    const int32_t pageLabelX = cardX + cardW - textWidth(&OpenSans10B, pageLabel) - 12;
+    drawText(&OpenSans10B, pageLabelX, heroY + 20, pageLabel);
+
+    const int32_t webY = 112;
+    const int32_t webH = 94;
+    epd_draw_rect(cardX, webY, cardW, webH, BLACK, _framebuffer);
+    drawText(&OpenSans12B, cardX + 16, webY + 24, "Config Web UI");
+    if (configServerReachable && !configUrl.isEmpty()) {
+        drawText(&OpenSans10B, cardX + 16, webY + 48, "Open this URL while the screen is awake:");
+        drawText(&OpenSans12B,
+                 cardX + 16,
+                 webY + 78,
+                 truncateToWidth(&OpenSans12B, configUrl, cardW - 32));
+    } else {
+        drawText(&OpenSans10B, cardX + 16, webY + 48, "Web UI is offline right now.");
+        drawText(&OpenSans10B, cardX + 16, webY + 74, "Tap the center button below for AP config mode.");
+    }
+
+    const int32_t howToY = 214;
+    const int32_t howToH = 236;
+    epd_draw_rect(cardX, howToY, cardW, howToH, BLACK, _framebuffer);
+    drawText(&OpenSans12B, cardX + 16, howToY + 24, "How to enter config mode");
+
+    const int32_t stepX = cardX + 16;
+    const int32_t stepY = howToY + 52;
+    const int32_t stepGap = 34;
+    const int32_t stepW = cardW - 32;
+
+    drawText(&OpenSans10B,
+             stepX,
+             stepY + stepGap * 0,
+             truncateToWidth(&OpenSans10B, "1. Click Config Mode on this page.", stepW));
+    drawText(&OpenSans10B,
+             stepX,
+             stepY + stepGap * 1,
+             truncateToWidth(&OpenSans10B, "2. Connect phone/PC to Wi-Fi: " + apSsid, stepW));
+    drawText(&OpenSans10B,
+             stepX,
+             stepY + stepGap * 2,
+             truncateToWidth(&OpenSans10B, "3. Open browser and go to: http://192.168.4.1", stepW));
+    drawText(&OpenSans10B,
+             stepX,
+             stepY + stepGap * 3,
+             truncateToWidth(&OpenSans10B, "4. Update Wi-Fi, API key, cities, default city, and units.", stepW));
+    drawText(&OpenSans10B,
+             stepX,
+             stepY + stepGap * 4,
+             truncateToWidth(&OpenSans10B, "5. Tap Save. The device reboots automatically.", stepW));
+
+    const int32_t summaryY = 456;
+    const int32_t summaryH = 40;
+    epd_draw_rect(cardX, summaryY, cardW, summaryH, BLACK, _framebuffer);
+    const String unitsLabel = useImperial ? "Fahrenheit (F)" : "Celsius (C)";
+    const String summaryLine = "Units: " + unitsLabel +
+                               "   Cities: " + String(cityCount) +
+                               "   Default city: " + String(defaultCityIndex + 1);
+    drawText(&OpenSans10B, cardX + 12, summaryY + 24, truncateToWidth(&OpenSans10B, summaryLine, cardW - 24));
+
+    drawText(&OpenSans12B, PREV_BTN_X + 56, FOOTER_BOX_Y + 22, "< Prev");
+    drawText(&OpenSans12B, NEXT_BTN_X + 56, FOOTER_BOX_Y + 22, "Next >");
+
+    const int32_t centerBtnW = 256;
+    const int32_t centerBtnH = 24;
+    const int32_t centerBtnX = (EPD_WIDTH - centerBtnW) / 2;
+    const int32_t centerBtnY = FOOTER_BOX_Y + 3;
+    epd_draw_rect(centerBtnX, centerBtnY, centerBtnW, centerBtnH, BLACK, _framebuffer);
+    const String centerBtnLabel = "Config Mode";
+    drawText(&OpenSans12B,
+             centerBtnX + (centerBtnW - textWidth(&OpenSans12B, centerBtnLabel)) / 2,
+             FOOTER_BOX_Y + 21,
+             centerBtnLabel);
 
     pushToDisplay(forceFullRefresh);
 }
@@ -688,7 +823,39 @@ void DisplayRenderer::renderStatusMessage(const String &title, const String &det
     epd_draw_rect(20, 20, EPD_WIDTH - 40, EPD_HEIGHT - 40, BLACK, _framebuffer);
 
     drawText(&OpenSans18B, 40, 120, title);
-    drawText(&OpenSans12B, 40, 190, detail);
+
+    const int32_t detailX = 40;
+    const int32_t detailY = 190;
+    const int32_t detailMaxWidth = EPD_WIDTH - 80;
+    const int32_t lineStep = 28;
+
+    int line = 0;
+    int start = 0;
+    while (start <= detail.length() && line < 10) {
+        const int newline = detail.indexOf('\n', start);
+        String chunk;
+        if (newline < 0) {
+            chunk = detail.substring(start);
+        } else {
+            chunk = detail.substring(start, newline);
+        }
+
+        String trimmed = chunk;
+        trimmed.trim();
+
+        if (!trimmed.isEmpty()) {
+            drawText(&OpenSans12B,
+                     detailX,
+                     detailY + line * lineStep,
+                     truncateToWidth(&OpenSans12B, trimmed, detailMaxWidth));
+        }
+        ++line;
+
+        if (newline < 0) {
+            break;
+        }
+        start = newline + 1;
+    }
 
     (void)forceFullRefresh;
     pushToDisplay(true);
